@@ -1,0 +1,109 @@
+name: Sync Upstream
+
+# Daily upstream sync: main stays a pure mirror of upstream main,
+# custom merges upstream and, when new commits arrived, dispatches
+# the custom build. Pushes made with GITHUB_TOKEN do not trigger
+# other workflows, so the build is dispatched explicitly.
+
+on:
+  schedule:
+    - cron: "0 19 * * *" # 03:00 Asia/Shanghai
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  sync:
+    name: Sync main mirror and merge into custom
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout custom with full history
+        uses: actions/checkout@v5
+        with:
+          ref: custom
+          fetch-depth: 0
+
+      - name: Fetch upstream and update branches
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/Asterisk4Magisk/AsteriskBOX.git 2>/dev/null \
+            || git remote set-url upstream https://github.com/Asterisk4Magisk/AsteriskBOX.git
+          git fetch --no-tags upstream main
+          git fetch --no-tags origin main custom
+
+          upstream_sha="$(git rev-parse upstream/main)"
+          main_sha="$(git rev-parse origin/main)"
+          echo "upstream/main = ${upstream_sha}"
+          echo "origin/main   = ${main_sha}"
+          echo "custom (HEAD) = $(git rev-parse HEAD)"
+
+          # main is a pure mirror: fast-forward only, never rewrite.
+          if [ "$main_sha" != "$upstream_sha" ]; then
+            if ! git merge-base --is-ancestor "$main_sha" "$upstream_sha"; then
+              echo "::error::origin/main has diverged from upstream/main; refusing to rewrite the mirror."
+              exit 1
+            fi
+            git push origin "upstream/main:refs/heads/main"
+            echo "main mirror fast-forwarded."
+          fi
+
+          merged=false
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo "custom already contains upstream/main; nothing to merge."
+          else
+            if ! git merge --no-edit upstream/main; then
+              git merge --abort || true
+              echo "::error::Merge conflict while merging upstream into custom. custom was left untouched; resolve manually."
+              exit 1
+            fi
+            git push origin HEAD:refs/heads/custom
+            merged=true
+            echo "Merged upstream into custom and pushed."
+          fi
+
+          # Self-heal: also build when the last published package does not
+          # match custom HEAD (previous build/dispatch failed or was
+          # cancelled), so a single failure cannot stall daily builds.
+          changed="$merged"
+          if [ "$changed" != "true" ]; then
+            cfg="buildSrc/src/main/kotlin/BuildConfig.kt"
+            version="$(sed -n 's/^[[:space:]]*const val VERSION_NAME = "\([^"]*\)".*/\1/p' "$cfg" | head -n 1)"
+            head_sha="$(git rev-parse HEAD)"
+            if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              if ! git ls-remote --tags origin "refs/tags/v${version}-custom.*" | grep -q "^${head_sha}"; then
+                echo "No stable custom release for HEAD yet; dispatching build."
+                changed=true
+              fi
+            else
+              dev_sha="$(git ls-remote --tags origin refs/tags/dev-latest | awk '{print $1}')"
+              if [ "$dev_sha" != "$head_sha" ]; then
+                echo "dev-latest (${dev_sha:-none}) != HEAD; dispatching build."
+                changed=true
+              fi
+            fi
+          fi
+          echo "changed=${changed}" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch custom build for the new upstream commits
+        if: steps.sync.outputs.changed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run build-custom.yml \
+            --repo "$GITHUB_REPOSITORY" --ref custom -f channel=auto
+          echo "Build dispatched."

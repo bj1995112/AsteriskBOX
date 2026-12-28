@@ -1,0 +1,503 @@
+name: Build Custom APK
+
+# Custom build for the bj1995112/AsteriskBOX fork.
+# The build job runs upstream code and therefore gets no secrets and
+# read-only permissions. Signing and publishing happen in a separate
+# job that never checks out or executes repository code.
+
+on:
+  push:
+    branches:
+      - custom
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel (auto = stable for x.y.z, dev otherwise)"
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - dev
+          - stable
+
+concurrency:
+  group: build-custom
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build unsigned arm64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    if: github.ref == 'refs/heads/custom'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout triggering commit with full history and submodules
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Determine channel, version and release metadata
+        id: meta
+        shell: bash
+        env:
+          REQUESTED_CHANNEL: ${{ github.event.inputs.channel || 'auto' }}
+        run: |
+          set -euo pipefail
+          cfg="buildSrc/src/main/kotlin/BuildConfig.kt"
+          read_const() {
+            sed -n "s/^[[:space:]]*const val $1 = \"\([^\"]*\)\".*/\1/p" "$cfg" | head -n 1
+          }
+          read_int() {
+            sed -n "s/^[[:space:]]*const val $1 = \([0-9][0-9]*\).*/\1/p" "$cfg" | head -n 1
+          }
+
+          upstream_version="$(read_const VERSION_NAME)"
+          build_tools="$(read_const BUILD_TOOLS_VERSION)"
+          ndk_version="$(read_const NDK_VERSION)"
+          target_sdk="$(read_int TARGET_SDK)"
+          target_sdk_minor="$(read_int TARGET_SDK_MINOR)"
+          for v in upstream_version build_tools ndk_version target_sdk target_sdk_minor; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Could not read $v from $cfg"
+              exit 1
+            fi
+          done
+
+          channel="$REQUESTED_CHANNEL"
+          if [ "$channel" = "auto" ]; then
+            if [[ "$upstream_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              channel="stable"
+            else
+              channel="dev"
+            fi
+          fi
+          if [ "$channel" = "stable" ] && ! [[ "$upstream_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::channel=stable requires a plain x.y.z VERSION_NAME, got '$upstream_version'"
+            exit 1
+          fi
+
+          base_version="${upstream_version%-dev}"
+          date_compact="$(TZ=Asia/Shanghai date +%Y%m%d)"
+          date_dashed="$(TZ=Asia/Shanghai date +%Y-%m-%d)"
+          commit_short="$(git rev-parse --short=12 HEAD)"
+          version_code="$(git rev-list --count HEAD)"
+
+          if [ "$channel" = "dev" ]; then
+            version_name="${base_version}-dev-${date_compact}"
+            tag="dev-latest"
+            title="【开发版】AsteriskBOX ${version_name}（${date_dashed}）"
+            filename="AsteriskBOX-dev-${base_version}-${date_compact}-arm64-v8a.apk"
+            label="【开发版】AsteriskBOX ${version_name} arm64-v8a.apk"
+          else
+            # Reuse the sequence if this exact commit was already released,
+            # otherwise take max existing sequence + 1.
+            seq=""
+            max_seq=0
+            while read -r tag_sha tag_ref; do
+              name="${tag_ref#refs/tags/}"
+              n="${name##*-custom.}"
+              case "$n" in ''|*[!0-9]*) continue ;; esac
+              if [ "$tag_sha" = "$GITHUB_SHA" ]; then seq="$n"; fi
+              n=$((10#$n)); if [ "$n" -gt "$max_seq" ]; then max_seq="$n"; fi
+            done < <(git ls-remote --tags origin "refs/tags/v${base_version}-custom.*")
+            if [ -z "$seq" ]; then seq=$((max_seq + 1)); fi
+            version_name="${base_version}-custom.${seq}"
+            tag="v${version_name}"
+            title="【正式版】AsteriskBOX ${tag}"
+            filename="AsteriskBOX-stable-${tag}-arm64-v8a.apk"
+            label="【正式版】AsteriskBOX ${tag} arm64-v8a.apk"
+          fi
+
+          mkdir -p dist
+          CHANNEL="$channel" TAG="$tag" TITLE="$title" FILENAME="$filename" \
+          LABEL="$label" VERSION_NAME="$version_name" \
+          UPSTREAM_VERSION="$upstream_version" VERSION_CODE="$version_code" \
+          BUILD_TOOLS="$build_tools" \
+          python3 - <<'PY'
+          import json, os
+          keys = {
+              "channel": "CHANNEL", "tag": "TAG", "title": "TITLE",
+              "filename": "FILENAME", "label": "LABEL",
+              "version_name": "VERSION_NAME",
+              "upstream_version": "UPSTREAM_VERSION",
+              "version_code": "VERSION_CODE", "build_tools": "BUILD_TOOLS",
+          }
+          data = {k: os.environ[v] for k, v in keys.items()}
+          with open("dist/metadata.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          PY
+
+          commits="$(git log -20 --no-merges --pretty=format:'- %s (%h)' | sed 's/@/@ /g' || true)"
+          if [ "$channel" = "dev" ]; then
+            channel_zh="开发版（每天同步上游后自动构建，滚动更新）"
+            channel_en="Development build (built automatically after the daily upstream sync, rolling update)"
+          else
+            channel_zh="正式版（基于上游正式版本构建）"
+            channel_en="Stable build (based on an upstream stable release)"
+          fi
+          {
+            echo "## 中文"
+            echo
+            echo "- 类型：${channel_zh}"
+            echo "- 版本：${version_name}（versionCode ${version_code}）"
+            echo "- 上游版本：${upstream_version}"
+            echo "- 提交：[${commit_short}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})"
+            echo "- 架构：arm64-v8a"
+            echo
+            echo "本包使用 Fork 专用签名密钥签名，与官方版签名不同：首次安装需先卸载官方版并备份配置，之后本 Fork 的包在 versionCode 更高时可直接覆盖升级；从较新的开发版装回较旧的正式版属于降级，需卸载重装。校验值见 SHA256SUMS.txt。"
+            echo
+            echo "### 最近提交"
+            echo
+            echo "${commits}"
+            echo
+            echo "---"
+            echo
+            echo "## English"
+            echo
+            echo "- Type: ${channel_en}"
+            echo "- Version: ${version_name} (versionCode ${version_code})"
+            echo "- Upstream version: ${upstream_version}"
+            echo "- Commit: [${commit_short}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})"
+            echo "- ABI: arm64-v8a"
+            echo
+            echo "Signed with this fork's dedicated key, which differs from the official signature: uninstall the official build (back up your configuration first) before the first install; afterwards this fork's builds upgrade over each other when the versionCode is higher; downgrading requires a reinstall. See SHA256SUMS.txt for the checksum."
+          } > dist/release-notes.md
+
+          {
+            echo "channel=${channel}"
+            echo "version_name=${version_name}"
+            echo "tag=${tag}"
+            echo "build_tools=${build_tools}"
+            echo "ndk_version=${ndk_version}"
+            echo "target_sdk=${target_sdk}"
+            echo "target_sdk_minor=${target_sdk_minor}"
+          } >> "$GITHUB_OUTPUT"
+          echo "channel=${channel} version_name=${version_name} tag=${tag}"
+
+      - name: Restrict build to arm64 and stamp version (runner only)
+        shell: bash
+        env:
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          VERSION_NAME="$VERSION_NAME" python3 - <<'PY'
+          import os, re
+          path = "buildSrc/src/main/kotlin/BuildConfig.kt"
+          src = open(path, encoding="utf-8").read()
+          src, n1 = re.subn(
+              r'(const val VERSION_NAME = ")[^"]*(")',
+              r"\g<1>" + os.environ["VERSION_NAME"] + r"\g<2>", src, count=1)
+          src, n2 = re.subn(
+              r"(SUPPORTED_ANDROID_ABIS\s*=\s*listOf\()[^)]*(\))",
+              r'\g<1>"arm64-v8a"\g<2>', src, count=1)
+          if n1 != 1 or n2 != 1:
+              raise SystemExit(f"patch failed: VERSION_NAME x{n1}, ABIS x{n2}")
+          open(path, "w", encoding="utf-8").write(src)
+          PY
+          grep -E 'VERSION_NAME|SUPPORTED_ANDROID_ABIS' buildSrc/src/main/kotlin/BuildConfig.kt
+
+      - name: Set up JDK 27
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: "27"
+
+      - name: Set up Gradle with cache
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Restore Android SDK and NDK cache
+        id: sdk-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/android-sdk-custom
+          key: android-sdk-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.target_sdk }}.${{ steps.meta.outputs.target_sdk_minor }}-bt${{ steps.meta.outputs.build_tools }}-ndk${{ steps.meta.outputs.ndk_version }}
+
+      - name: Install Android SDK packages
+        shell: bash
+        env:
+          TARGET_SDK: ${{ steps.meta.outputs.target_sdk }}
+          TARGET_SDK_MINOR: ${{ steps.meta.outputs.target_sdk_minor }}
+          BUILD_TOOLS: ${{ steps.meta.outputs.build_tools }}
+          NDK_VERSION: ${{ steps.meta.outputs.ndk_version }}
+        run: |
+          set -euo pipefail
+          sdk_root="$HOME/android-sdk-custom"
+          mkdir -p "$sdk_root"
+          sdkmanager="$(command -v sdkmanager || true)"
+          if [ -z "$sdkmanager" ]; then
+            sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          need=()
+          [ -x "$sdk_root/platform-tools/adb" ] || need+=("platform-tools")
+          [ -x "$sdk_root/cmdline-tools/latest/bin/sdkmanager" ] || need+=("cmdline-tools;latest")
+          # API 37+ platforms carry a minor version: android-37.0, android-37.2, ...
+          [ -f "$sdk_root/platforms/android-${TARGET_SDK}.0/android.jar" ] || need+=("platforms;android-${TARGET_SDK}.0")
+          if [ "$TARGET_SDK_MINOR" != "0" ]; then
+            [ -f "$sdk_root/platforms/android-${TARGET_SDK}.${TARGET_SDK_MINOR}/android.jar" ] || need+=("platforms;android-${TARGET_SDK}.${TARGET_SDK_MINOR}")
+          fi
+          [ -x "$sdk_root/build-tools/${BUILD_TOOLS}/apksigner" ] || need+=("build-tools;${BUILD_TOOLS}")
+          [ -f "$sdk_root/ndk/${NDK_VERSION}/source.properties" ] || need+=("ndk;${NDK_VERSION}")
+          if [ "${#need[@]}" -gt 0 ]; then
+            yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses > /dev/null || true
+            "$sdkmanager" --sdk_root="$sdk_root" "${need[@]}"
+          fi
+          {
+            echo "ANDROID_HOME=${sdk_root}"
+            echo "ANDROID_SDK_ROOT=${sdk_root}"
+            echo "ANDROID_NDK_HOME=${sdk_root}/ndk/${NDK_VERSION}"
+            echo "ANDROID_NDK_ROOT=${sdk_root}/ndk/${NDK_VERSION}"
+          } >> "$GITHUB_ENV"
+          echo "sdk.dir=${sdk_root}" > local.properties
+
+      - name: Save Android SDK and NDK cache (before upstream code runs)
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/android-sdk-custom
+          key: android-sdk-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.target_sdk }}.${{ steps.meta.outputs.target_sdk_minor }}-bt${{ steps.meta.outputs.build_tools }}-ndk${{ steps.meta.outputs.ndk_version }}
+
+      - name: Build release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew --no-daemon :app:assembleRelease
+
+      - name: Collect arm64 unsigned APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find app/build/outputs/apk/release -maxdepth 1 -name '*arm64-v8a*.apk' | sort)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one arm64 APK, found ${#apks[@]}"
+            find app/build/outputs/apk -name '*.apk' || true
+            exit 1
+          fi
+          cp "${apks[0]}" dist/unsigned.apk
+          ls -lh dist
+
+      - name: Upload unsigned APK and metadata
+        uses: actions/upload-artifact@v6
+        with:
+          name: custom-apk-${{ github.run_id }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  sign-publish:
+    name: Sign and publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.ref == 'refs/heads/custom'
+    permissions:
+      contents: write
+    steps:
+      - name: Download unsigned APK and metadata
+        uses: actions/download-artifact@v7
+        with:
+          name: custom-apk-${{ github.run_id }}
+          path: dist
+
+      # dist/ was writable by the build job, so nothing in it is trusted:
+      # validate every field against a strict whitelist and rebuild the
+      # title/filename/label here instead of using the supplied values.
+      - name: Validate metadata and rebuild release names
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys
+          data = json.load(open("dist/metadata.json", encoding="utf-8"))
+          def fail(msg):
+              print(f"::error::metadata validation failed: {msg}")
+              sys.exit(1)
+          channel = data.get("channel", "")
+          version = data.get("version_name", "")
+          build_tools = data.get("build_tools", "")
+          version_code = str(data.get("version_code", ""))
+          if not re.fullmatch(r"\d+\.\d+\.\d+", build_tools):
+              fail(f"build_tools={build_tools!r}")
+          if not version_code.isdigit():
+              fail(f"version_code={version_code!r}")
+          if channel == "dev":
+              m = re.fullmatch(r"(\d+\.\d+\.\d+)-dev-(\d{4})(\d{2})(\d{2})", version)
+              if not m:
+                  fail(f"dev version_name={version!r}")
+              base, y, mo, d = m.groups()
+              tag = "dev-latest"
+              title = f"【开发版】AsteriskBOX {version}（{y}-{mo}-{d}）"
+              filename = f"AsteriskBOX-dev-{base}-{y}{mo}{d}-arm64-v8a.apk"
+              label = f"【开发版】AsteriskBOX {version} arm64-v8a.apk"
+          elif channel == "stable":
+              if not re.fullmatch(r"\d+\.\d+\.\d+-custom\.\d+", version):
+                  fail(f"stable version_name={version!r}")
+              tag = f"v{version}"
+              title = f"【正式版】AsteriskBOX {tag}"
+              filename = f"AsteriskBOX-stable-{tag}-arm64-v8a.apk"
+              label = f"【正式版】AsteriskBOX {tag} arm64-v8a.apk"
+          else:
+              fail(f"channel={channel!r}")
+          # Drop anything unexpected the build job may have planted.
+          keep = {"unsigned.apk", "metadata.json", "release-notes.md"}
+          for name in os.listdir("dist"):
+              if name not in keep:
+                  os.remove(os.path.join("dist", name))
+          out = {
+              "channel": channel, "tag": tag, "title": title,
+              "filename": filename, "label": label,
+              "version_name": version, "version_code": version_code,
+              "build_tools": build_tools,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              for k, v in out.items():
+                  assert "\n" not in v and "\r" not in v
+                  f.write(f"{k}={v}\n")
+          print(out)
+          PY
+
+      - name: Set up JDK for apksigner
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: "27"
+
+      - name: Verify unsigned APK identity before signing
+        shell: bash
+        env:
+          BUILD_TOOLS: ${{ steps.meta.outputs.build_tools }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          bt_dir="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          if [ ! -x "$bt_dir/aapt2" ]; then
+            sdkmanager="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+            yes | "$sdkmanager" --licenses > /dev/null || true
+            "$sdkmanager" "build-tools;$BUILD_TOOLS"
+          fi
+          badging="$("$bt_dir/aapt2" dump badging dist/unsigned.apk)"
+          echo "$badging" | head -n 5
+          echo "$badging" | grep -q "package: name='org.asterisk.zcc.abox' versionCode='${VERSION_CODE}' versionName='${VERSION_NAME}'" \
+            || { echo "::error::APK package/version does not match validated metadata"; exit 1; }
+          echo "$badging" | grep -q "native-code:.*'arm64-v8a'" \
+            || { echo "::error::APK has no arm64-v8a native code"; exit 1; }
+
+      - name: Sign APK with the fork key
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          FILENAME: ${{ steps.meta.outputs.filename }}
+          BUILD_TOOLS: ${{ steps.meta.outputs.build_tools }}
+        run: |
+          set -euo pipefail
+          for v in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS; do
+            if [ -z "${!v:-}" ]; then
+              echo "::error::Missing repository secret $v"
+              exit 1
+            fi
+          done
+          export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+
+          bt_dir="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          if [ ! -x "$bt_dir/apksigner" ]; then
+            sdkmanager="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+            yes | "$sdkmanager" --licenses > /dev/null || true
+            "$sdkmanager" "build-tools;$BUILD_TOOLS"
+          fi
+
+          keystore="$RUNNER_TEMP/fork.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          trap 'rm -f "$keystore"' EXIT
+
+          "$bt_dir/zipalign" -P 16 -f 4 dist/unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$bt_dir/apksigner" sign \
+            --ks "$keystore" \
+            --ks-type PKCS12 \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "dist/$FILENAME" \
+            "$RUNNER_TEMP/aligned.apk"
+          "$bt_dir/apksigner" verify --verbose --print-certs "dist/$FILENAME"
+          "$bt_dir/zipalign" -c -P 16 -v 4 "dist/$FILENAME" | tail -n 3
+
+          (cd dist && sha256sum "$FILENAME" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          ls -lh dist
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          FILENAME: ${{ steps.meta.outputs.filename }}
+          LABEL: ${{ steps.meta.outputs.label }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          asset="dist/${FILENAME}#${LABEL}"
+
+          if [ "$CHANNEL" = "dev" ]; then
+            if gh release view "$TAG" --repo "$repo" > /dev/null 2>&1; then
+              # Upload the new package first so a failure keeps yesterday's.
+              gh release upload "$TAG" "$asset" --repo "$repo" --clobber
+              gh release upload "$TAG" dist/SHA256SUMS.txt --repo "$repo" --clobber
+              gh api -X PATCH "repos/${repo}/git/refs/tags/${TAG}" \
+                -f sha="$GITHUB_SHA" -F force=true > /dev/null
+              release_id="$(gh api "repos/${repo}/releases/tags/${TAG}" --jq .id)"
+              gh api -X PATCH "repos/${repo}/releases/${release_id}" \
+                -f name="$TITLE" -F body=@dist/release-notes.md \
+                -F prerelease=true -F draft=false > /dev/null
+              # Delete stale assets only after the new one is in place.
+              gh api "repos/${repo}/releases/tags/${TAG}" |
+                jq -r --arg fn "$FILENAME" '.assets[] | select(.name != $fn and .name != "SHA256SUMS.txt") | .id' |
+              while read -r asset_id; do
+                [ -n "$asset_id" ] && gh api -X DELETE "repos/${repo}/releases/assets/${asset_id}"
+              done
+            else
+              gh release create "$TAG" "$asset" dist/SHA256SUMS.txt \
+                --repo "$repo" --target "$GITHUB_SHA" \
+                --title "$TITLE" --notes-file dist/release-notes.md --prerelease
+              # If the tag pre-existed without a release, create kept its
+              # old target; force it to this commit (idempotent).
+              gh api -X PATCH "repos/${repo}/git/refs/tags/${TAG}" \
+                -f sha="$GITHUB_SHA" -F force=true > /dev/null
+            fi
+          else
+            if gh release view "$TAG" --repo "$repo" > /dev/null 2>&1; then
+              tag_sha="$(gh api "repos/${repo}/git/ref/tags/${TAG}" --jq .object.sha)"
+              if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+                echo "::error::Tag $TAG points at $tag_sha, not this commit; refusing to overwrite a stable release."
+                exit 1
+              fi
+              gh release upload "$TAG" "$asset" dist/SHA256SUMS.txt \
+                --repo "$repo" --clobber
+              release_id="$(gh api "repos/${repo}/releases/tags/${TAG}" --jq .id)"
+              gh api -X PATCH "repos/${repo}/releases/${release_id}" \
+                -f name="$TITLE" -F body=@dist/release-notes.md \
+                -F prerelease=false -F draft=false -f make_latest=true > /dev/null
+            else
+              gh release create "$TAG" "$asset" dist/SHA256SUMS.txt \
+                --repo "$repo" --target "$GITHUB_SHA" \
+                --title "$TITLE" --notes-file dist/release-notes.md --latest
+            fi
+          fi
+          echo "Published: ${GITHUB_SERVER_URL}/${repo}/releases/tag/${TAG}"
