@@ -12,6 +12,7 @@ on:
     paths-ignore:
       - "**.md"
       - "docs/**"
+      - ".github/workflows/**"
   workflow_dispatch:
     inputs:
       channel:
@@ -138,6 +139,60 @@ jobs:
           PY
 
           commits="$(git log -20 --no-merges --pretty=format:'- %s (%h)' | sed 's/@/@ /g' || true)"
+          # Chinese summary for the notes: classify recent commit subjects
+          # into Chinese categories and extract component version bumps.
+          # Raw English subjects never enter the Chinese section; they are
+          # listed only under English / Recent commits below.
+          git log -20 --no-merges --pretty=format:'%s' > "$RUNNER_TEMP/subjects.txt" || true
+          python3 - "$RUNNER_TEMP/subjects.txt" > "$RUNNER_TEMP/summary-zh.txt" <<'PY'
+          import re, sys
+          subjects = [l.strip() for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+          cats = [
+              ("feat", "新功能"), ("fix", "修复"), ("ui", "界面调整"),
+              ("refactor", "重构"), ("perf", "性能优化"), ("i18n", "翻译"),
+              ("docs", "文档"), ("ci", "构建流程"), ("chore", "维护更新"),
+          ]
+          counts = {zh: 0 for _, zh in cats}
+          counts["版本更新"] = 0
+          counts["其他"] = 0
+          components = [
+              (r"sing-box", "内核更新：sing-box "),
+              (r"asteriskd", "asteriskd 更新"),
+              (r"bpf2socks", "bpf2socks 更新"),
+              (r"bpf-?matcher", "bpfmatcher 更新"),
+              (r"AsteriskEnhance|enhance", "增强模块更新"),
+              (r"hev-socks5-tunnel|hevtun", "hev-socks5-tunnel 更新"),
+              (r"AndroidLibBoxLite|libbox", "libbox 更新"),
+          ]
+          found = {}
+          ver_re = r"(v?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)"
+          for s in subjects:
+              low = s.lower()
+              if re.match(r"bump version\b", low):
+                  counts["版本更新"] += 1
+              else:
+                  m = re.match(r"([a-z][a-z0-9]*)(\([^)]*\))?!?:", low)
+                  label = dict(cats).get(m.group(1)) if m else None
+                  counts[label or "其他"] += 1
+              for pat, label in components:
+                  if label in found:
+                      continue
+                  m = re.search(pat + r"[^0-9]{0,24}?" + ver_re, s, re.IGNORECASE)
+                  if m:
+                      v = m.group(1)
+                      found[label] = v if v.startswith("v") else "v" + v
+          order = [zh for _, zh in cats] + ["版本更新", "其他"]
+          parts = [f"{zh} {counts[zh]} 项" for zh in order if counts[zh]]
+          if subjects:
+              print(f"- 本次更新（最近 {len(subjects)} 个提交）：" + "、".join(parts) + "。")
+          else:
+              print("- 本次更新：无新提交记录。")
+          for _, label in components:
+              if label in found:
+                  sep = "" if label.endswith(" ") else "："
+                  print(f"- {label}{sep}{found[label]}")
+          PY
+          summary_zh="$(cat "$RUNNER_TEMP/summary-zh.txt")"
           if [ "$channel" = "dev" ]; then
             channel_zh="开发版（每天同步上游后自动构建，滚动更新）"
             channel_en="Development build (built automatically after the daily upstream sync, rolling update)"
@@ -156,9 +211,9 @@ jobs:
             echo
             echo "本包使用 Fork 专用签名密钥签名，与官方版签名不同：首次安装需先卸载官方版并备份配置，之后本 Fork 的包在 versionCode 更高时可直接覆盖升级；从较新的开发版装回较旧的正式版属于降级，需卸载重装。校验值见 SHA256SUMS.txt。"
             echo
-            echo "### 最近提交"
+            echo "### 本次更新"
             echo
-            echo "${commits}"
+            echo "${summary_zh}"
             echo
             echo "---"
             echo
@@ -171,6 +226,10 @@ jobs:
             echo "- ABI: arm64-v8a"
             echo
             echo "Signed with this fork's dedicated key, which differs from the official signature: uninstall the official build (back up your configuration first) before the first install; afterwards this fork's builds upgrade over each other when the versionCode is higher; downgrading requires a reinstall. See SHA256SUMS.txt for the checksum."
+            echo
+            echo "### Recent commits"
+            echo
+            echo "${commits}"
           } > dist/release-notes.md
 
           {
