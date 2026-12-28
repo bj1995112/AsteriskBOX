@@ -1,3 +1,7 @@
+> **Fork 说明（bj1995112/AsteriskBOX）**：本仓库 Fork 自 [Asterisk4Magisk/AsteriskBOX](https://github.com/Asterisk4Magisk/AsteriskBOX)，简体中文说明见 [README_zh_CN.md](README_zh_CN.md)。`main` 分支为上游纯镜像，`custom` 为默认分支（本 Fork 的改动与构建流程）。每天凌晨同步上游，有新提交时自动构建 arm64 开发包，见 Releases 中的【开发版】（滚动更新，[dev-latest](https://github.com/bj1995112/AsteriskBOX/releases/tag/dev-latest)）；上游发布正式版后单独发布【正式版】（同为 arm64）。本 Fork 使用专用签名密钥，与官方版签名不同：首次安装需先卸载官方版并备份配置；之后本 Fork 的包在 versionCode 更高时可直接覆盖升级，从较新的开发版装回较旧的正式版属于降级，需卸载重装。
+>
+> **Fork note**: `main` mirrors upstream; `custom` (default) carries this fork's changes and build workflows. Daily 【开发版】 (dev) arm64 builds roll on `dev-latest`; 【正式版】 (stable) builds are released separately. Signed with a dedicated key — uninstall the official build (back up your configuration first) before the first install.
+
 English | [简体中文](README_zh_CN.md)
 
 # AsteriskBOX
