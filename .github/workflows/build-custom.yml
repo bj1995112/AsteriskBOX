@@ -24,9 +24,17 @@ on:
           - auto
           - dev
           - stable
+      build_ref:
+        description: "Optional full 40-char commit SHA to build (default: triggering commit)"
+        required: false
+        default: ""
+        type: string
 
+# Group by channel + target commit: a stable backfill build for an older
+# commit must not cancel (or be cancelled by) the HEAD auto/dev build,
+# while repeat builds of the same channel+commit still dedupe.
 concurrency:
-  group: build-custom
+  group: build-custom-${{ inputs.channel || 'auto' }}-${{ inputs.build_ref || 'head' }}
   cancel-in-progress: true
 
 permissions: {}
@@ -40,9 +48,21 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout triggering commit with full history and submodules
+      - name: Validate build_ref input
+        shell: bash
+        env:
+          BUILD_REF: ${{ inputs.build_ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BUILD_REF" ] && ! [[ "$BUILD_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::build_ref must be a full 40-char lowercase commit SHA"
+            exit 1
+          fi
+
+      - name: Checkout build commit with full history and submodules
         uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.build_ref || github.sha }}
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
@@ -90,12 +110,29 @@ jobs:
           base_version="${upstream_version%-dev}"
           date_compact="$(TZ=Asia/Shanghai date +%Y%m%d)"
           date_dashed="$(TZ=Asia/Shanghai date +%Y-%m-%d)"
+          # Actual commit being built: HEAD of the checkout, which is
+          # build_ref when given and the triggering commit otherwise.
+          # Everything below (versionCode, notes, tag targets) keys off
+          # this, never off GITHUB_SHA.
+          build_sha="$(git rev-parse HEAD)"
           commit_short="$(git rev-parse --short=12 HEAD)"
           version_code="$(git rev-list --count HEAD)"
+          # A backfill build must target a commit already merged into
+          # custom, not an arbitrary commit present in the repository.
+          custom_sha="$(git ls-remote origin refs/heads/custom | awk '{print $1}')"
+          git fetch --no-tags --quiet origin custom
+          if ! git merge-base --is-ancestor "$build_sha" "$custom_sha"; then
+            echo "::error::Build commit $build_sha is not an ancestor of custom"
+            exit 1
+          fi
 
+          archive_tag=""
           if [ "$channel" = "dev" ]; then
             version_name="${base_version}-dev-${date_compact}"
             tag="dev-latest"
+            # Every dev build is also archived under its own dated tag;
+            # same-day reruns overwrite that day's archive only.
+            archive_tag="dev-${base_version}-${date_compact}"
             title="【开发版】AsteriskBOX ${version_name}（${date_dashed}）"
             filename="AsteriskBOX-dev-${base_version}-${date_compact}-arm64-v8a.apk"
             label="【开发版】AsteriskBOX ${version_name} arm64-v8a.apk"
@@ -108,7 +145,7 @@ jobs:
               name="${tag_ref#refs/tags/}"
               n="${name##*-custom.}"
               case "$n" in ''|*[!0-9]*) continue ;; esac
-              if [ "$tag_sha" = "$GITHUB_SHA" ]; then seq="$n"; fi
+              if [ "$tag_sha" = "$build_sha" ]; then seq="$n"; fi
               n=$((10#$n)); if [ "$n" -gt "$max_seq" ]; then max_seq="$n"; fi
             done < <(git ls-remote --tags origin "refs/tags/v${base_version}-custom.*")
             if [ -z "$seq" ]; then seq=$((max_seq + 1)); fi
@@ -120,14 +157,16 @@ jobs:
           fi
 
           mkdir -p dist
-          CHANNEL="$channel" TAG="$tag" TITLE="$title" FILENAME="$filename" \
+          CHANNEL="$channel" TAG="$tag" ARCHIVE_TAG="$archive_tag" \
+          TITLE="$title" FILENAME="$filename" \
           LABEL="$label" VERSION_NAME="$version_name" \
           UPSTREAM_VERSION="$upstream_version" VERSION_CODE="$version_code" \
-          BUILD_TOOLS="$build_tools" \
+          BUILD_TOOLS="$build_tools" BUILD_SHA="$build_sha" \
           python3 - <<'PY'
           import json, os
           keys = {
-              "channel": "CHANNEL", "tag": "TAG", "title": "TITLE",
+              "channel": "CHANNEL", "tag": "TAG", "archive_tag": "ARCHIVE_TAG",
+              "title": "TITLE", "build_sha": "BUILD_SHA",
               "filename": "FILENAME", "label": "LABEL",
               "version_name": "VERSION_NAME",
               "upstream_version": "UPSTREAM_VERSION",
@@ -206,7 +245,7 @@ jobs:
             echo "- 类型：${channel_zh}"
             echo "- 版本：${version_name}（versionCode ${version_code}）"
             echo "- 上游版本：${upstream_version}"
-            echo "- 提交：[${commit_short}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})"
+            echo "- 提交：[${commit_short}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${build_sha})"
             echo "- 架构：arm64-v8a"
             echo
             echo "本包使用 Fork 专用签名密钥签名，与官方版签名不同：首次安装需先卸载官方版并备份配置，之后本 Fork 的包在 versionCode 更高时可直接覆盖升级；从较新的开发版装回较旧的正式版属于降级，需卸载重装。校验值见 SHA256SUMS.txt。"
@@ -222,7 +261,7 @@ jobs:
             echo "- Type: ${channel_en}"
             echo "- Version: ${version_name} (versionCode ${version_code})"
             echo "- Upstream version: ${upstream_version}"
-            echo "- Commit: [${commit_short}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})"
+            echo "- Commit: [${commit_short}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${build_sha})"
             echo "- ABI: arm64-v8a"
             echo
             echo "Signed with this fork's dedicated key, which differs from the official signature: uninstall the official build (back up your configuration first) before the first install; afterwards this fork's builds upgrade over each other when the versionCode is higher; downgrading requires a reinstall. See SHA256SUMS.txt for the checksum."
@@ -236,12 +275,14 @@ jobs:
             echo "channel=${channel}"
             echo "version_name=${version_name}"
             echo "tag=${tag}"
+            echo "archive_tag=${archive_tag}"
+            echo "build_sha=${build_sha}"
             echo "build_tools=${build_tools}"
             echo "ndk_version=${ndk_version}"
             echo "target_sdk=${target_sdk}"
             echo "target_sdk_minor=${target_sdk_minor}"
           } >> "$GITHUB_OUTPUT"
-          echo "channel=${channel} version_name=${version_name} tag=${tag}"
+          echo "channel=${channel} version_name=${version_name} tag=${tag} archive_tag=${archive_tag} build_sha=${build_sha}"
 
       - name: Restrict build to arm64 and stamp version (runner only)
         shell: bash
@@ -387,6 +428,9 @@ jobs:
           version = data.get("version_name", "")
           build_tools = data.get("build_tools", "")
           version_code = str(data.get("version_code", ""))
+          build_sha = data.get("build_sha", "")
+          if not re.fullmatch(r"[0-9a-f]{40}", build_sha):
+              fail(f"build_sha={build_sha!r}")
           if not re.fullmatch(r"\d+\.\d+\.\d+", build_tools):
               fail(f"build_tools={build_tools!r}")
           if not version_code.isdigit():
@@ -397,6 +441,7 @@ jobs:
                   fail(f"dev version_name={version!r}")
               base, y, mo, d = m.groups()
               tag = "dev-latest"
+              archive_tag = f"dev-{base}-{y}{mo}{d}"
               title = f"【开发版】AsteriskBOX {version}（{y}-{mo}-{d}）"
               filename = f"AsteriskBOX-dev-{base}-{y}{mo}{d}-arm64-v8a.apk"
               label = f"【开发版】AsteriskBOX {version} arm64-v8a.apk"
@@ -404,18 +449,25 @@ jobs:
               if not re.fullmatch(r"\d+\.\d+\.\d+-custom\.\d+", version):
                   fail(f"stable version_name={version!r}")
               tag = f"v{version}"
+              archive_tag = ""
               title = f"【正式版】AsteriskBOX {tag}"
               filename = f"AsteriskBOX-stable-{tag}-arm64-v8a.apk"
               label = f"【正式版】AsteriskBOX {tag} arm64-v8a.apk"
           else:
               fail(f"channel={channel!r}")
+          # Supplied tags must match the reconstructed ones exactly.
+          if data.get("tag", "") != tag:
+              fail(f"tag={data.get('tag')!r} != {tag!r}")
+          if data.get("archive_tag", "") != archive_tag:
+              fail(f"archive_tag={data.get('archive_tag')!r} != {archive_tag!r}")
           # Drop anything unexpected the build job may have planted.
           keep = {"unsigned.apk", "metadata.json", "release-notes.md"}
           for name in os.listdir("dist"):
               if name not in keep:
                   os.remove(os.path.join("dist", name))
           out = {
-              "channel": channel, "tag": tag, "title": title,
+              "channel": channel, "tag": tag, "archive_tag": archive_tag,
+              "build_sha": build_sha, "title": title,
               "filename": filename, "label": label,
               "version_name": version, "version_code": version_code,
               "build_tools": build_tools,
@@ -506,6 +558,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ steps.meta.outputs.channel }}
           TAG: ${{ steps.meta.outputs.tag }}
+          ARCHIVE_TAG: ${{ steps.meta.outputs.archive_tag }}
+          BUILD_SHA: ${{ steps.meta.outputs.build_sha }}
           TITLE: ${{ steps.meta.outputs.title }}
           FILENAME: ${{ steps.meta.outputs.filename }}
           LABEL: ${{ steps.meta.outputs.label }}
@@ -514,37 +568,48 @@ jobs:
           repo="$GITHUB_REPOSITORY"
           asset="dist/${FILENAME}#${LABEL}"
 
-          if [ "$CHANNEL" = "dev" ]; then
-            if gh release view "$TAG" --repo "$repo" > /dev/null 2>&1; then
-              # Upload the new package first so a failure keeps yesterday's.
-              gh release upload "$TAG" "$asset" --repo "$repo" --clobber
-              gh release upload "$TAG" dist/SHA256SUMS.txt --repo "$repo" --clobber
-              gh api -X PATCH "repos/${repo}/git/refs/tags/${TAG}" \
-                -f sha="$GITHUB_SHA" -F force=true > /dev/null
-              release_id="$(gh api "repos/${repo}/releases/tags/${TAG}" --jq .id)"
+          # Publish one dev prerelease (archive tag or dev-latest).
+          # Upload the new package first so a failure keeps the old one;
+          # delete stale assets only after the new one is in place.
+          publish_dev() {
+            local tag="$1"
+            if gh release view "$tag" --repo "$repo" > /dev/null 2>&1; then
+              gh release upload "$tag" "$asset" --repo "$repo" --clobber
+              gh release upload "$tag" dist/SHA256SUMS.txt --repo "$repo" --clobber
+              gh api -X PATCH "repos/${repo}/git/refs/tags/${tag}" \
+                -f sha="$BUILD_SHA" -F force=true > /dev/null
+              local release_id
+              release_id="$(gh api "repos/${repo}/releases/tags/${tag}" --jq .id)"
               gh api -X PATCH "repos/${repo}/releases/${release_id}" \
                 -f name="$TITLE" -F body=@dist/release-notes.md \
                 -F prerelease=true -F draft=false > /dev/null
-              # Delete stale assets only after the new one is in place.
-              gh api "repos/${repo}/releases/tags/${TAG}" |
+              gh api "repos/${repo}/releases/tags/${tag}" |
                 jq -r --arg fn "$FILENAME" '.assets[] | select(.name != $fn and .name != "SHA256SUMS.txt") | .id' |
               while read -r asset_id; do
                 [ -n "$asset_id" ] && gh api -X DELETE "repos/${repo}/releases/assets/${asset_id}"
               done
             else
-              gh release create "$TAG" "$asset" dist/SHA256SUMS.txt \
-                --repo "$repo" --target "$GITHUB_SHA" \
+              gh release create "$tag" "$asset" dist/SHA256SUMS.txt \
+                --repo "$repo" --target "$BUILD_SHA" \
                 --title "$TITLE" --notes-file dist/release-notes.md --prerelease
               # If the tag pre-existed without a release, create kept its
-              # old target; force it to this commit (idempotent).
-              gh api -X PATCH "repos/${repo}/git/refs/tags/${TAG}" \
-                -f sha="$GITHUB_SHA" -F force=true > /dev/null
+              # old target; force it to the build commit (idempotent).
+              gh api -X PATCH "repos/${repo}/git/refs/tags/${tag}" \
+                -f sha="$BUILD_SHA" -F force=true > /dev/null
             fi
+            echo "Published: ${GITHUB_SERVER_URL}/${repo}/releases/tag/${tag}"
+          }
+
+          if [ "$CHANNEL" = "dev" ]; then
+            # Archive first: if it fails, dev-latest still holds the
+            # previous package untouched.
+            publish_dev "$ARCHIVE_TAG"
+            publish_dev "$TAG"
           else
             if gh release view "$TAG" --repo "$repo" > /dev/null 2>&1; then
               tag_sha="$(gh api "repos/${repo}/git/ref/tags/${TAG}" --jq .object.sha)"
-              if [ "$tag_sha" != "$GITHUB_SHA" ]; then
-                echo "::error::Tag $TAG points at $tag_sha, not this commit; refusing to overwrite a stable release."
+              if [ "$tag_sha" != "$BUILD_SHA" ]; then
+                echo "::error::Tag $TAG points at $tag_sha, not build commit $BUILD_SHA; refusing to overwrite a stable release."
                 exit 1
               fi
               gh release upload "$TAG" "$asset" dist/SHA256SUMS.txt \
@@ -555,8 +620,8 @@ jobs:
                 -F prerelease=false -F draft=false -f make_latest=true > /dev/null
             else
               gh release create "$TAG" "$asset" dist/SHA256SUMS.txt \
-                --repo "$repo" --target "$GITHUB_SHA" \
+                --repo "$repo" --target "$BUILD_SHA" \
                 --title "$TITLE" --notes-file dist/release-notes.md --latest
             fi
+            echo "Published: ${GITHUB_SERVER_URL}/${repo}/releases/tag/${TAG}"
           fi
-          echo "Published: ${GITHUB_SERVER_URL}/${repo}/releases/tag/${TAG}"

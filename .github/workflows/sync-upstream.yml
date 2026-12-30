@@ -60,6 +60,7 @@ jobs:
             echo "main mirror fast-forwarded."
           fi
 
+          old_head="$(git rev-parse HEAD)"
           merged=false
           if git merge-base --is-ancestor "$upstream_sha" HEAD; then
             echo "custom already contains upstream/main; nothing to merge."
@@ -95,15 +96,74 @@ jobs:
               fi
             fi
           fi
+
+          # Stable-release backfill scan: if upstream flipped VERSION_NAME
+          # to a plain x.y.z and then to the next -dev within the commits
+          # merged just now, HEAD already reads -dev and the auto build
+          # would skip the stable release. Scan only this merge's new
+          # upstream commits (never history) and dispatch a stable build
+          # pinned to the stable commit itself. When HEAD is that same
+          # plain version, the auto build covers it; do not duplicate.
+          stable_dispatches=""
+          if [ "$merged" = "true" ]; then
+            head_version="$(sed -n 's/^[[:space:]]*const val VERSION_NAME = "\([^"]*\)".*/\1/p' buildSrc/src/main/kotlin/BuildConfig.kt | head -n 1)"
+            # BEGIN stable-scan (extracted verbatim by local simulation)
+            declare -A stable_sha=()
+            stable_versions=()
+            while read -r sha; do
+              [ -n "$sha" ] || continue
+              v="$(git show "${sha}:buildSrc/src/main/kotlin/BuildConfig.kt" 2>/dev/null \
+                | sed -n 's/^[[:space:]]*const val VERSION_NAME = "\([^"]*\)".*/\1/p' | head -n 1)"
+              if [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                # Keep the last commit carrying each plain version: the
+                # most complete state of that stable release.
+                if [ -z "${stable_sha[$v]:-}" ]; then stable_versions+=("$v"); fi
+                stable_sha["$v"]="$sha"
+              fi
+            done < <(git rev-list --reverse --topo-order "${old_head}..${upstream_sha}")
+            for v in "${stable_versions[@]:-}"; do
+              [ -n "$v" ] || continue
+              if [ "$v" = "$head_version" ]; then
+                echo "HEAD is already stable ${v}; auto build covers it."
+                continue
+              fi
+              if [ -n "$(git ls-remote --tags origin "refs/tags/v${v}-custom.*")" ]; then
+                echo "Stable ${v} already has a custom release tag; skipping backfill."
+                continue
+              fi
+              echo "Stable ${v} found in merged commits at ${stable_sha[$v]}; will dispatch backfill build."
+              stable_dispatches="${stable_dispatches}${v} ${stable_sha[$v]}"$'\n'
+            done
+            # END stable-scan
+          fi
+          {
+            echo "stable_dispatches<<EOF_STABLE"
+            printf '%s' "$stable_dispatches"
+            echo "EOF_STABLE"
+          } >> "$GITHUB_OUTPUT"
           echo "changed=${changed}" >> "$GITHUB_OUTPUT"
 
-      - name: Dispatch custom build for the new upstream commits
-        if: steps.sync.outputs.changed == 'true'
+      - name: Dispatch custom builds for the new upstream commits
+        if: steps.sync.outputs.changed == 'true' || steps.sync.outputs.stable_dispatches != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CHANGED: ${{ steps.sync.outputs.changed }}
+          STABLE_DISPATCHES: ${{ steps.sync.outputs.stable_dispatches }}
         run: |
           set -euo pipefail
-          gh workflow run build-custom.yml \
-            --repo "$GITHUB_REPOSITORY" --ref custom -f channel=auto
-          echo "Build dispatched."
+          # Stable backfills first, each pinned to its stable commit;
+          # concurrency groups differ per channel+commit, so these run
+          # alongside the HEAD auto build without cancelling it.
+          while read -r version sha; do
+            [ -n "${version:-}" ] || continue
+            gh workflow run build-custom.yml \
+              --repo "$GITHUB_REPOSITORY" --ref custom \
+              -f channel=stable -f build_ref="$sha"
+            echo "Stable backfill dispatched for ${version} at ${sha}."
+          done <<< "$STABLE_DISPATCHES"
+          if [ "$CHANGED" = "true" ]; then
+            gh workflow run build-custom.yml \
+              --repo "$GITHUB_REPOSITORY" --ref custom -f channel=auto
+            echo "HEAD auto build dispatched."
+          fi
